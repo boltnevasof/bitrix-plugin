@@ -1,0 +1,23 @@
+{
+  "id": "openclaw-bitrix24",
+  "name": "Bitrix24",
+  "version": "1.0.0",
+  "description": "Интеграция с Bitrix24: контакты, сделки, лиды, задачи, уведомления",
+  "entry": "src/index.ts",
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "authType": { "type": "string", "enum": ["webhook", "oauth"], "default": "webhook" },
+      "webhookUrl": { "type": "string", "description": "URL входящего вебхука" },
+      "domain": { "type": "string", "description": "Домен портала, напр. mycompany.bitrix24.com" },
+      "clientId": { "type": "string" },
+      "clientSecret": { "type": "string" },
+      "accessToken": { "type": "string" },
+      "refreshToken": { "type": "string" },
+      "tokenExpiresAt": { "type": "number" },
+      "dataDir": { "type": "string", "default": "data" },
+      "refreshIntervalHours": { "type": "number", "default": 0.5 }
+    },
+    "required": ["authType"]
+  }
+}
