@@ -165,6 +165,185 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
     }
   }
 
+  /**
+   * Оборачивает execute-функцию tool'а в try/catch.
+   * При ошибке возвращает { error: "..." } вместо необработанного exception.
+   * Паттерн аналогичный ya-clients.
+   */
+  function safe<T>(
+    fn: (callId: string, params: Record<string, unknown>) => Promise<T>,
+  ): (callId: string, params: Record<string, unknown>) => Promise<T | { error: string }> {
+    return async (callId, params) => {
+      try {
+        return await fn(callId, params);
+      } catch (err) {
+        const message = (err as Error).message ?? 'Неизвестная ошибка';
+        api.logger.error(`Tool error: ${message}`);
+        return { error: message };
+      }
+    };
+  }
+
+  /**
+   * Валидация webhook URL.
+   * Формат: https://{subdomain}.bitrix24.{tld}/rest/{user_id}/{token}/
+   */
+  function validateWebhookUrl(url: string): { valid: boolean; domain?: string; error?: string } {
+    try {
+      const parsed = new URL(url.trim().replace(/\/$/, ''));
+      const hostname = parsed.hostname;
+
+      // Проверяем домен *.bitrix24.com / *.bitrix24.ru и т.д.
+      if (!/\.bitrix24\.\w+$/.test(hostname)) {
+        return { valid: false, error: 'URL должен быть на домене *.bitrix24.com или *.bitrix24.ru' };
+      }
+
+      // Проверяем путь /rest/{user_id}/{token}
+      if (!/^\/rest\/\d+\/[a-zA-Z0-9]+\/?$/.test(parsed.pathname)) {
+        return { valid: false, error: 'Неверный формат webhook URL. Ожидается: https://домен.bitrix24.com/rest/{user_id}/{token}/' };
+      }
+
+      return { valid: true, domain: hostname };
+    } catch {
+      return { valid: false, error: 'Невалидный URL' };
+    }
+  }
+
+  // ══════════════════════════════════════
+  //  TOOLS: Подключение
+  // ══════════════════════════════════════
+
+  api.registerTool({
+    id: 'bitrix24_connect_webhook',
+    name: 'bitrix24_connect_webhook',
+    description:
+      'Подключить Bitrix24 через Webhook URL. Пользователь создаёт входящий вебхук в Битрикс24 (Приложения → Разработчикам → Другое → Входящий вебхук) с правами CRM, Задачи, Уведомления, копирует URL и передаёт сюда.',
+    parameters: {
+      type: 'object',
+      properties: {
+        webhook_url: {
+          type: 'string',
+          description: 'URL входящего вебхука, напр. https://mycompany.bitrix24.com/rest/1/abc123xyz/',
+        },
+      },
+      required: ['webhook_url'],
+    },
+    execute: safe(async (_callId, params) => {
+      const url = (params.webhook_url as string).trim();
+
+      // 1. Валидация формата URL
+      const validation = validateWebhookUrl(url);
+      if (!validation.valid) {
+        return { error: validation.error };
+      }
+
+      // 2. Тестовый запрос — проверяем что URL рабочий
+      client.configure({
+        authType: 'webhook',
+        webhookUrl: url,
+        domain: validation.domain,
+      });
+
+      const healthy = await client.healthCheck();
+      if (!healthy) {
+        return {
+          error: 'Webhook URL не работает. Проверьте что вебхук активен и имеет нужные права (CRM, Задачи, Уведомления).',
+        };
+      }
+
+      // 3. Сохраняем зашифрованный токен
+      await tokenStore.save({
+        authType: 'webhook',
+        domain: validation.domain!,
+        webhookUrl: url,
+        connectedAt: new Date().toISOString(),
+        status: 'connected',
+      });
+
+      api.logger.info(`Bitrix24 подключён: ${validation.domain}`);
+
+      return {
+        success: true,
+        domain: validation.domain,
+        message: `Bitrix24 подключён! Портал: ${validation.domain}`,
+      };
+    }),
+  });
+
+  api.registerTool({
+    id: 'bitrix24_connect_oauth',
+    name: 'bitrix24_connect_oauth',
+    description:
+      'Подключить Bitrix24 через OAuth. Нужны client_id, client_secret, access_token и refresh_token от зарегистрированного приложения.',
+    parameters: {
+      type: 'object',
+      properties: {
+        domain: { type: 'string', description: 'Домен портала, напр. mycompany.bitrix24.com' },
+        client_id: { type: 'string', description: 'Client ID приложения' },
+        client_secret: { type: 'string', description: 'Client Secret приложения' },
+        access_token: { type: 'string', description: 'Access Token' },
+        refresh_token: { type: 'string', description: 'Refresh Token' },
+      },
+      required: ['domain', 'client_id', 'client_secret', 'access_token', 'refresh_token'],
+    },
+    execute: safe(async (_callId, params) => {
+      const portalDomain = (params.domain as string).trim();
+
+      // 1. Тестовый запрос
+      client.configure({
+        authType: 'oauth',
+        domain: portalDomain,
+        accessToken: params.access_token as string,
+      });
+
+      const healthy = await client.healthCheck();
+      if (!healthy) {
+        return { error: 'OAuth токен не работает. Проверьте credentials.' };
+      }
+
+      // 2. Сохраняем
+      await tokenStore.save({
+        authType: 'oauth',
+        domain: portalDomain,
+        clientId: params.client_id as string,
+        clientSecret: params.client_secret as string,
+        accessToken: params.access_token as string,
+        refreshToken: params.refresh_token as string,
+        tokenExpiresAt: Date.now() + 3600 * 1000, // 1 час
+        connectedAt: new Date().toISOString(),
+        status: 'connected',
+      });
+
+      api.logger.info(`Bitrix24 OAuth подключён: ${portalDomain}`);
+
+      return {
+        success: true,
+        domain: portalDomain,
+        message: `Bitrix24 подключён через OAuth! Портал: ${portalDomain}`,
+      };
+    }),
+  });
+
+  api.registerTool({
+    id: 'bitrix24_disconnect',
+    name: 'bitrix24_disconnect',
+    description: 'Отключить Bitrix24 от Delegato.',
+    parameters: {
+      type: 'object',
+      properties: {},
+      required: [],
+    },
+    execute: async () => {
+      try {
+        await tokenStore.updateStatus('disconnected');
+        api.logger.info('Bitrix24 отключён');
+        return { success: true, message: 'Bitrix24 отключён.' };
+      } catch (err) {
+        return { error: (err as Error).message };
+      }
+    },
+  });
+
   // ══════════════════════════════════════
   //  TOOLS: Контакты
   // ══════════════════════════════════════
@@ -187,7 +366,7 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
       },
       required: ['name'],
     },
-    execute: async (_callId, params) => {
+    execute: safe(async (_callId, params) => {
       ensureConnected();
       const fields: Record<string, unknown> = {
         NAME: params.name,
@@ -201,7 +380,7 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
 
       const res = await client.call<number>('crm.contact.add', { fields });
       return { id: res.result };
-    },
+    }),
   });
 
   api.registerTool({
@@ -215,14 +394,14 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
       },
       required: ['contact_id'],
     },
-    execute: async (_callId, params) => {
+    execute: safe(async (_callId, params) => {
       ensureConnected();
       const res = await client.call<BitrixContact>('crm.contact.get', {
         id: params.contact_id,
         select: CRM_SELECT_ALL,
       });
       return res.result;
-    },
+    }),
   });
 
   api.registerTool({
@@ -240,7 +419,7 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
       },
       required: [],
     },
-    execute: async (_callId, params) => {
+    execute: safe(async (_callId, params) => {
       ensureConnected();
       const filter: Record<string, unknown> = {};
       if (params.query) {
@@ -275,7 +454,7 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
           COMPANY_ID: c.COMPANY_ID,
         })),
       };
-    },
+    }),
   });
 
   api.registerTool({
@@ -297,7 +476,7 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
       },
       required: ['contact_id'],
     },
-    execute: async (_callId, params) => {
+    execute: safe(async (_callId, params) => {
       ensureConnected();
       const fields: Record<string, unknown> = {};
       if (params.name) fields.NAME = params.name;
@@ -327,7 +506,7 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
         fields,
       });
       return { success: res.result, id: params.contact_id };
-    },
+    }),
   });
 
   api.registerTool({
@@ -341,11 +520,11 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
       },
       required: ['contact_id'],
     },
-    execute: async (_callId, params) => {
+    execute: safe(async (_callId, params) => {
       ensureConnected();
       const res = await client.call<boolean>('crm.contact.delete', { id: params.contact_id });
       return { success: res.result };
-    },
+    }),
   });
 
   // ══════════════════════════════════════
@@ -371,7 +550,7 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
       },
       required: ['title'],
     },
-    execute: async (_callId, params) => {
+    execute: safe(async (_callId, params) => {
       ensureConnected();
       const fields: Record<string, unknown> = {
         TITLE: params.title,
@@ -387,7 +566,7 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
 
       const res = await client.call<number>('crm.deal.add', { fields });
       return { id: res.result };
-    },
+    }),
   });
 
   api.registerTool({
@@ -401,14 +580,14 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
       },
       required: ['deal_id'],
     },
-    execute: async (_callId, params) => {
+    execute: safe(async (_callId, params) => {
       ensureConnected();
       const res = await client.call<BitrixDeal>('crm.deal.get', {
         id: params.deal_id,
         select: CRM_SELECT_STANDARD,
       });
       return res.result;
-    },
+    }),
   });
 
   api.registerTool({
@@ -427,7 +606,7 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
       },
       required: [],
     },
-    execute: async (_callId, params) => {
+    execute: safe(async (_callId, params) => {
       ensureConnected();
       const filter: Record<string, unknown> = {};
       if (params.query) filter['%TITLE'] = params.query;
@@ -455,7 +634,7 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
           CONTACT_ID: d.CONTACT_ID,
         })),
       };
-    },
+    }),
   });
 
   api.registerTool({
@@ -475,7 +654,7 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
       },
       required: ['deal_id'],
     },
-    execute: async (_callId, params) => {
+    execute: safe(async (_callId, params) => {
       ensureConnected();
       const fields: Record<string, unknown> = {};
       if (params.title) fields.TITLE = params.title;
@@ -491,7 +670,7 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
         fields,
       });
       return { success: res.result, id: params.deal_id };
-    },
+    }),
   });
 
   api.registerTool({
@@ -505,11 +684,11 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
       },
       required: ['deal_id'],
     },
-    execute: async (_callId, params) => {
+    execute: safe(async (_callId, params) => {
       ensureConnected();
       const res = await client.call<boolean>('crm.deal.delete', { id: params.deal_id });
       return { success: res.result };
-    },
+    }),
   });
 
   api.registerTool({
@@ -529,7 +708,7 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
       },
       required: ['deal_id', 'product_name'],
     },
-    execute: async (_callId, params) => {
+    execute: safe(async (_callId, params) => {
       ensureConnected();
 
       // GET текущие товары чтобы не потерять их
@@ -555,7 +734,7 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
         rows: allRows,
       });
       return { success: res.result };
-    },
+    }),
   });
 
   // ══════════════════════════════════════
@@ -579,7 +758,7 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
       },
       required: ['title'],
     },
-    execute: async (_callId, params) => {
+    execute: safe(async (_callId, params) => {
       ensureConnected();
       const fields: Record<string, unknown> = {
         TITLE: params.title,
@@ -594,7 +773,7 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
 
       const res = await client.call<number>('crm.lead.add', { fields });
       return { id: res.result };
-    },
+    }),
   });
 
   api.registerTool({
@@ -608,14 +787,14 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
       },
       required: ['lead_id'],
     },
-    execute: async (_callId, params) => {
+    execute: safe(async (_callId, params) => {
       ensureConnected();
       const res = await client.call<BitrixLead>('crm.lead.get', {
         id: params.lead_id,
         select: CRM_SELECT_ALL,
       });
       return res.result;
-    },
+    }),
   });
 
   api.registerTool({
@@ -633,7 +812,7 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
       },
       required: [],
     },
-    execute: async (_callId, params) => {
+    execute: safe(async (_callId, params) => {
       ensureConnected();
       const filter: Record<string, unknown> = {};
       if (params.query) filter['%TITLE'] = params.query;
@@ -661,7 +840,7 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
           EMAIL: l.EMAIL,
         })),
       };
-    },
+    }),
   });
 
   api.registerTool({
@@ -680,7 +859,7 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
       },
       required: ['lead_id'],
     },
-    execute: async (_callId, params) => {
+    execute: safe(async (_callId, params) => {
       ensureConnected();
       const fields: Record<string, unknown> = {};
       if (params.title) fields.TITLE = params.title;
@@ -695,7 +874,7 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
         fields,
       });
       return { success: res.result, id: params.lead_id };
-    },
+    }),
   });
 
   api.registerTool({
@@ -709,11 +888,11 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
       },
       required: ['lead_id'],
     },
-    execute: async (_callId, params) => {
+    execute: safe(async (_callId, params) => {
       ensureConnected();
       const res = await client.call<boolean>('crm.lead.delete', { id: params.lead_id });
       return { success: res.result };
-    },
+    }),
   });
 
   // ══════════════════════════════════════
@@ -736,7 +915,7 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
       },
       required: ['title'],
     },
-    execute: async (_callId, params) => {
+    execute: safe(async (_callId, params) => {
       ensureConnected();
       const fields: Record<string, unknown> = {
         TITLE: params.title,
@@ -748,7 +927,7 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
 
       const res = await client.call<{ task: { id: number } }>('tasks.task.add', { fields });
       return { id: res.result?.task?.id ?? res.result };
-    },
+    }),
   });
 
   api.registerTool({
@@ -762,13 +941,13 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
       },
       required: ['task_id'],
     },
-    execute: async (_callId, params) => {
+    execute: safe(async (_callId, params) => {
       ensureConnected();
       const res = await client.call<{ task: BitrixTask }>('tasks.task.get', {
         taskId: params.task_id,
       });
       return res.result?.task ?? res.result;
-    },
+    }),
   });
 
   api.registerTool({
@@ -784,7 +963,7 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
       },
       required: [],
     },
-    execute: async (_callId, params) => {
+    execute: safe(async (_callId, params) => {
       ensureConnected();
       const filter: Record<string, unknown> = {};
       if (params.responsible_id) filter['RESPONSIBLE_ID'] = params.responsible_id;
@@ -809,7 +988,7 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
           responsibleId: t.responsibleId,
         })),
       };
-    },
+    }),
   });
 
   api.registerTool({
@@ -828,7 +1007,7 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
       },
       required: ['task_id'],
     },
-    execute: async (_callId, params) => {
+    execute: safe(async (_callId, params) => {
       ensureConnected();
       const fields: Record<string, unknown> = {};
       if (params.title) fields.TITLE = params.title;
@@ -842,7 +1021,7 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
         fields,
       });
       return { success: true, id: params.task_id };
-    },
+    }),
   });
 
   api.registerTool({
@@ -856,11 +1035,11 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
       },
       required: ['task_id'],
     },
-    execute: async (_callId, params) => {
+    execute: safe(async (_callId, params) => {
       ensureConnected();
       await client.call('tasks.task.complete', { taskId: params.task_id });
       return { success: true };
-    },
+    }),
   });
 
   api.registerTool({
@@ -874,11 +1053,11 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
       },
       required: ['task_id'],
     },
-    execute: async (_callId, params) => {
+    execute: safe(async (_callId, params) => {
       ensureConnected();
       await client.call('tasks.task.delete', { taskId: params.task_id });
       return { success: true };
-    },
+    }),
   });
 
   // ══════════════════════════════════════
@@ -898,14 +1077,14 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
       },
       required: ['user_id', 'message'],
     },
-    execute: async (_callId, params) => {
+    execute: safe(async (_callId, params) => {
       ensureConnected();
       const res = await client.call<number>('im.notify.personal.add', {
         USER_ID: params.user_id,
         MESSAGE: params.message,
       });
       return { success: true, id: res.result };
-    },
+    }),
   });
 
   // ══════════════════════════════════════
@@ -930,7 +1109,7 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
       },
       required: ['entity_type', 'entity_id', 'comment'],
     },
-    execute: async (_callId, params) => {
+    execute: safe(async (_callId, params) => {
       ensureConnected();
       const res = await client.call<number>('crm.timeline.comment.add', {
         fields: {
@@ -940,7 +1119,7 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
         },
       });
       return { id: res.result };
-    },
+    }),
   });
 
   // ══════════════════════════════════════
@@ -972,7 +1151,7 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
       },
       required: ['commands'],
     },
-    execute: async (_callId, params) => {
+    execute: safe(async (_callId, params) => {
       ensureConnected();
       const commands = params.commands as BatchCommand[];
       const halt = (params.halt as 0 | 1) ?? 0;
@@ -986,7 +1165,7 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
         results: resultData,
         errors: Object.keys(errors).length > 0 ? errors : undefined,
       };
-    },
+    }),
   });
 
   // ══════════════════════════════════════
@@ -1009,7 +1188,7 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
       },
       required: ['entity_type'],
     },
-    execute: async (_callId, params) => {
+    execute: safe(async (_callId, params) => {
       ensureConnected();
       const entityType = params.entity_type as string;
 
@@ -1026,7 +1205,7 @@ export default function openclawBitrix24(api: OpenClawPluginApi): void {
       setCachedFields(entityType, fields);
 
       return { fields, cached: false };
-    },
+    }),
   });
 
   // ══════════════════════════════════════
